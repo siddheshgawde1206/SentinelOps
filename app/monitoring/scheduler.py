@@ -3,7 +3,8 @@ import asyncio
 import json
 import logging
 import time
-import httpx
+
+from core.safe_http import safe_get
 
 from database.connection import SessionLocal
 from models.incident import Incident
@@ -49,15 +50,21 @@ async def collect_application_logs(health_url, timeout_seconds):
     logs_url = health_url.rsplit("/", 1)[0] + "/api/logs"
 
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.get(logs_url)
-            response.raise_for_status()
+        response = await safe_get(
+            url=logs_url,
+            timeout_seconds=timeout_seconds
+        )
 
-            return {
-                "logs_url": logs_url,
-                "status_code": response.status_code,
-                "logs": response.json()
-            }
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Log endpoint returned HTTP {response.status_code}"
+            )
+
+        return {
+            "logs_url": logs_url,
+            "status_code": response.status_code,
+            "logs": response.json()
+        }
 
     except Exception as error:
         logger.warning(

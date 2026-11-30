@@ -3,10 +3,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from database.connection import get_db
+from core.url_security import UnsafeURL
+
 from schemas.monitored_app import (
     MonitoredAppCreate,
     MonitoredAppUpdate
 )
+
 from services.monitored_app_service import (
     create_monitored_app,
     get_all_monitored_apps,
@@ -14,6 +17,14 @@ from services.monitored_app_service import (
     update_monitored_app,
     delete_monitored_app
 )
+
+from app.monitoring.health_checker import check_application_health
+
+from services.app_health_service import (
+    save_health_check,
+    get_app_health_history
+)
+
 
 router = APIRouter(
     prefix="/api/monitored-apps",
@@ -41,7 +52,14 @@ def register_application(
     app_data: MonitoredAppCreate,
     db: Session = Depends(get_db)
 ):
-    app = create_monitored_app(db, app_data)
+    try:
+        app = create_monitored_app(db, app_data)
+    except UnsafeURL as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error)
+        ) from error
+
     return {
         "message": "Application registered successfully",
         "data": app_to_dict(app)
@@ -51,6 +69,7 @@ def register_application(
 @router.get("/")
 def list_applications(db: Session = Depends(get_db)):
     apps = get_all_monitored_apps(db)
+
     return {
         "total": len(apps),
         "applications": [app_to_dict(app) for app in apps]
@@ -79,7 +98,13 @@ def edit_application(
     app_data: MonitoredAppUpdate,
     db: Session = Depends(get_db)
 ):
-    app = update_monitored_app(db, app_id, app_data)
+    try:
+        app = update_monitored_app(db, app_id, app_data)
+    except UnsafeURL as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error)
+        ) from error
 
     if not app:
         raise HTTPException(
@@ -110,14 +135,6 @@ def remove_application(
         "message": "Application deleted successfully",
         "app_id": app_id
     }
-
-
-
-from app.monitoring.health_checker import check_application_health
-from services.app_health_service import (
-    save_health_check,
-    get_app_health_history
-)
 
 
 @router.get("/{app_id}/health")

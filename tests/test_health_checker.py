@@ -1,8 +1,9 @@
 
-import pytest
-import httpx
-
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+import aiohttp
+import pytest
 
 from app.monitoring.health_checker import check_application_health
 
@@ -10,24 +11,19 @@ from app.monitoring.health_checker import check_application_health
 @pytest.mark.asyncio
 async def test_application_healthy():
 
-    mock_response = httpx.Response(
-        200,
-        request=httpx.Request("GET", "http://test.com/health")
+    mock_response = SimpleNamespace(
+        status_code=200
     )
 
     with patch(
-        "app.monitoring.health_checker.httpx.AsyncClient"
-    ) as mock_client:
+        "app.monitoring.health_checker.safe_get",
+        new_callable=AsyncMock
+    ) as mock_safe_get:
 
-        mock_client.return_value.__aenter__ = AsyncMock()
-        mock_client.return_value.__aexit__ = AsyncMock(return_value=False)
-
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-            return_value=mock_response
-        )
+        mock_safe_get.return_value = mock_response
 
         result = await check_application_health(
-            "http://test.com/health"
+            "https://test.com/health"
         )
 
     assert result["status"] == "healthy"
@@ -38,46 +34,40 @@ async def test_application_healthy():
 @pytest.mark.asyncio
 async def test_application_unhealthy():
 
-    mock_response = httpx.Response(
-        503,
-        request=httpx.Request("GET", "http://test.com/health")
+    mock_response = SimpleNamespace(
+        status_code=503
     )
 
     with patch(
-        "app.monitoring.health_checker.httpx.AsyncClient"
-    ) as mock_client:
+        "app.monitoring.health_checker.safe_get",
+        new_callable=AsyncMock
+    ) as mock_safe_get:
 
-        mock_client.return_value.__aenter__ = AsyncMock()
-        mock_client.return_value.__aexit__ = AsyncMock(return_value=False)
-
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-            return_value=mock_response
-        )
+        mock_safe_get.return_value = mock_response
 
         result = await check_application_health(
-            "http://test.com/health"
+            "https://test.com/health"
         )
 
     assert result["status"] == "unhealthy"
     assert result["http_status_code"] == 503
+    assert result["error"] is None
 
 
 @pytest.mark.asyncio
 async def test_application_unreachable():
 
     with patch(
-        "app.monitoring.health_checker.httpx.AsyncClient"
-    ) as mock_client:
+        "app.monitoring.health_checker.safe_get",
+        new_callable=AsyncMock
+    ) as mock_safe_get:
 
-        mock_client.return_value.__aenter__ = AsyncMock()
-        mock_client.return_value.__aexit__ = AsyncMock(return_value=False)
-
-        mock_client.return_value.__aenter__.return_value.get = AsyncMock(
-            side_effect=httpx.ConnectError("Connection failed")
+        mock_safe_get.side_effect = aiohttp.ClientConnectionError(
+            "Connection refused"
         )
 
         result = await check_application_health(
-            "http://test.com/health"
+            "https://test.com/health"
         )
 
     assert result["status"] == "unhealthy"
