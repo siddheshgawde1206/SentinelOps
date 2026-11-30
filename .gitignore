@@ -1,0 +1,34 @@
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python environments
+venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs and runtime data
+*.log
+logs/
+*.jsonl
+incident_evidence.json
+research_data.txt
+
+# Build files
+build/
+dist/
+*.egg-info/
+
+# IDE and OS
+.idea/
+.DS_Store
+Thumbs.db
