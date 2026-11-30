@@ -11,6 +11,7 @@ from models.monitored_app import MonitoredApp
 from models.app_health_check import AppHealthCheck
 from models.incident import Incident
 from models.incident_history import IncidentHistory
+from models.monitoring_state import MonitoringState
 
 
 @pytest.fixture
@@ -26,7 +27,8 @@ def db_session():
         MonitoredApp.__table__,
         AppHealthCheck.__table__,
         Incident.__table__,
-        IncidentHistory.__table__
+        IncidentHistory.__table__,
+        MonitoringState.__table__
     ]
 
     Base.metadata.create_all(
@@ -51,6 +53,7 @@ def db_session():
         Base.metadata.drop_all(
             bind=test_engine,
             tables=[
+                MonitoringState.__table__,
                 IncidentHistory.__table__,
                 Incident.__table__,
                 AppHealthCheck.__table__,
