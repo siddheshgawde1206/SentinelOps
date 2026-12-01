@@ -26,6 +26,11 @@ from services.monitoring_state_service import (
     reset_monitoring_state
 )
 
+from services.monitoring_lock_service import (
+    try_acquire_monitoring_lock,
+    release_monitoring_lock
+)
+
 from app.monitoring.health_checker import check_application_health
 
 
@@ -205,8 +210,25 @@ async def check_registered_app(app_config):
     app_name = app_config["name"]
 
     db = SessionLocal()
+    lock_acquired = False
 
     try:
+
+        # Acquire a per-application lock before reading monitoring state.
+        lock_acquired = try_acquire_monitoring_lock(
+            db=db,
+            app_id=app_id
+        )
+
+        if not lock_acquired:
+
+            logger.debug(
+                "Skipping monitoring check for app %s. "
+                "Another worker already owns its monitoring lock.",
+                app_id
+            )
+
+            return
 
         # Load persistent monitoring state from PostgreSQL.
         state = get_or_create_monitoring_state(
@@ -464,6 +486,29 @@ async def check_registered_app(app_config):
         )
 
     finally:
+
+        # Always release the lock before returning the DB connection
+        # to the connection pool.
+        if lock_acquired:
+
+            try:
+
+                release_monitoring_lock(
+                    db=db,
+                    app_id=app_id
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "Could not release monitoring lock for app %s. "
+                    "Invalidating the database session to avoid "
+                    "returning a locked connection to the pool.",
+                    app_id
+                )
+
+                db.invalidate()
+
         db.close()
 
 

@@ -1,5 +1,6 @@
 
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from models.monitoring_state import MonitoringState
 
@@ -31,6 +32,22 @@ def get_or_create_monitoring_state(
         db.refresh(state)
 
         return state
+
+    except IntegrityError:
+        db.rollback()
+
+        # Another worker may have created this state
+        # at the same time.
+        state = (
+            db.query(MonitoringState)
+            .filter(MonitoringState.app_id == app_id)
+            .first()
+        )
+
+        if state:
+            return state
+
+        raise
 
     except Exception:
         db.rollback()
