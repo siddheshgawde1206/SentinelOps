@@ -2,6 +2,7 @@
 import uuid
 from datetime import datetime, timezone
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from models.incident import Incident
@@ -28,36 +29,52 @@ def create_incident(
     """
     Create a new incident or reuse an existing active incident.
 
-    When app_id is provided, duplicate detection is restricted
-    to the same monitored application.
+    PostgreSQL advisory locks prevent simultaneous workers
+    from creating duplicate incidents for the same fingerprint.
     """
 
-    if fingerprint:
+    try:
 
-        existing_query = db.query(Incident).filter(
-            Incident.fingerprint == fingerprint,
-            Incident.status.in_(ACTIVE_STATUSES)
-        )
+        if fingerprint:
 
-        if app_id is None:
-            existing_query = existing_query.filter(
-                Incident.app_id.is_(None)
+            # PostgreSQL transaction-level concurrency protection.
+            if db.get_bind().dialect.name == "postgresql":
+
+                lock_key = (
+                    f"sentinelops:incident:{app_id}:{fingerprint}"
+                )
+
+                db.execute(
+                    text(
+                        "SELECT pg_advisory_xact_lock(hashtext(:lock_key))"
+                    ),
+                    {"lock_key": lock_key}
+                )
+
+            existing_query = db.query(Incident).filter(
+                Incident.fingerprint == fingerprint,
+                Incident.status.in_(ACTIVE_STATUSES)
             )
-        else:
-            existing_query = existing_query.filter(
-                Incident.app_id == app_id
+
+            if app_id is None:
+                existing_query = existing_query.filter(
+                    Incident.app_id.is_(None)
+                )
+            else:
+                existing_query = existing_query.filter(
+                    Incident.app_id == app_id
+                )
+
+            existing_incident = (
+                existing_query
+                .order_by(Incident.last_seen.desc())
+                .first()
             )
 
-        existing_incident = (
-            existing_query
-            .order_by(Incident.last_seen.desc())
-            .first()
-        )
+            if existing_incident:
 
-        if existing_incident:
-            existing_incident.last_seen = datetime.now(timezone.utc)
+                existing_incident.last_seen = datetime.now(timezone.utc)
 
-            try:
                 db.commit()
                 db.refresh(existing_incident)
 
@@ -68,35 +85,30 @@ def create_incident(
 
                 return existing_incident
 
-            except Exception:
-                db.rollback()
-                raise
+        incident_id = (
+            f"INC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-"
+            f"{uuid.uuid4().hex[:8].upper()}"
+        )
 
-    incident_id = (
-        f"INC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-"
-        f"{uuid.uuid4().hex[:8].upper()}"
-    )
+        incident = Incident(
+            incident_id=incident_id,
+            app_id=app_id,
+            fingerprint=fingerprint,
+            title=title,
+            description=description,
+            severity=severity.upper(),
+            status="OPEN"
+        )
 
-    incident = Incident(
-        incident_id=incident_id,
-        app_id=app_id,
-        fingerprint=fingerprint,
-        title=title,
-        description=description,
-        severity=severity.upper(),
-        status="OPEN"
-    )
+        history = IncidentHistory(
+            incident_id=incident_id,
+            previous_status=None,
+            new_status="OPEN",
+            event_type="INCIDENT_CREATED",
+            description="New incident created in SentinelOps",
+            performed_by="SYSTEM"
+        )
 
-    history = IncidentHistory(
-        incident_id=incident_id,
-        previous_status=None,
-        new_status="OPEN",
-        event_type="INCIDENT_CREATED",
-        description="New incident created in SentinelOps",
-        performed_by="SYSTEM"
-    )
-
-    try:
         db.add(incident)
         db.add(history)
 
@@ -154,6 +166,7 @@ def update_incident_status(
 
     incident.status = new_status
 
+    # Record the time when the incident is resolved.
     if new_status == "RESOLVED":
         incident.resolved_at = datetime.now(timezone.utc)
 

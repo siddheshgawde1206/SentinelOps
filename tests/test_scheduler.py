@@ -1,32 +1,47 @@
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.monitoring import scheduler
+from models.monitored_app import MonitoredApp
+from models.incident import Incident
+from models.monitoring_state import MonitoringState
+
 
 @pytest.fixture(autouse=True)
 def reset_scheduler_state():
-
-    scheduler.failure_counts.clear()
-    scheduler.recovery_success_counts.clear()
-    scheduler.alerted_apps.clear()
-    scheduler.active_incidents.clear()
     scheduler.active_tasks.clear()
     scheduler.next_check_times.clear()
+    scheduler.inactive_app_ids.clear()
 
     yield
 
-    scheduler.failure_counts.clear()
-    scheduler.recovery_success_counts.clear()
-    scheduler.alerted_apps.clear()
-    scheduler.active_incidents.clear()
     scheduler.active_tasks.clear()
     scheduler.next_check_times.clear()
+    scheduler.inactive_app_ids.clear()
+
+
+@pytest.fixture
+def test_app(db_session):
+    app = MonitoredApp(
+        name="Test Application",
+        health_url="http://localhost:9000/health",
+        environment="testing",
+        interval_seconds=10,
+        failure_threshold=2,
+        timeout_seconds=5.0,
+        enabled=True
+    )
+
+    db_session.add(app)
+    db_session.commit()
+    db_session.refresh(app)
+
+    return app
+
 
 def unhealthy_result():
-
     return {
         "url": "http://localhost:9000/health",
         "status": "unhealthy",
@@ -36,8 +51,8 @@ def unhealthy_result():
         "checked_at": "2026-11-30T19:00:00"
     }
 
-def healthy_result():
 
+def healthy_result():
     return {
         "url": "http://localhost:9000/health",
         "status": "healthy",
@@ -47,8 +62,14 @@ def healthy_result():
         "checked_at": "2026-11-30T19:01:00"
     }
 
+
 @pytest.mark.asyncio
-async def test_failure_below_threshold_does_not_create_incident(db_session, monkeypatch):
+async def test_failure_below_threshold_does_not_create_incident(
+    db_session,
+    test_app,
+    monkeypatch
+):
+    app_id = test_app.id
 
     monkeypatch.setattr(
         scheduler,
@@ -77,24 +98,36 @@ async def test_failure_below_threshold_does_not_create_incident(db_session, monk
     )
 
     app_config = {
-        "id": 101,
-        "name": "Test Application",
-        "health_url": "http://localhost:9000/health",
-        "timeout_seconds": 5.0,
+        "id": app_id,
+        "name": test_app.name,
+        "health_url": test_app.health_url,
+        "timeout_seconds": test_app.timeout_seconds,
         "failure_threshold": 2
     }
 
     await scheduler.check_registered_app(app_config)
 
-    assert scheduler.failure_counts[101] == 1
-    assert 101 not in scheduler.alerted_apps
+    state = (
+        db_session.query(MonitoringState)
+        .filter(MonitoringState.app_id == app_id)
+        .first()
+    )
+
+    assert state is not None
+    assert state.failure_count == 1
+    assert state.recovery_success_count == 0
+    assert state.alerted is False
+
     create_incident_mock.assert_not_called()
+
 
 @pytest.mark.asyncio
 async def test_failure_at_threshold_creates_incident(
     db_session,
+    test_app,
     monkeypatch
 ):
+    app_id = test_app.id
 
     monkeypatch.setattr(
         scheduler,
@@ -114,11 +147,24 @@ async def test_failure_at_threshold_creates_incident(
         Mock()
     )
 
-    incident = SimpleNamespace(
-        incident_id="INC-SCHEDULER-001"
+    incident = Incident(
+        incident_id="INC-SCHEDULER-001",
+        app_id=app_id,
+        fingerprint="TEST-FINGERPRINT-001",
+        title="Test Application is unhealthy",
+        description="Test application failure",
+        severity="HIGH",
+        status="OPEN"
     )
 
-    create_incident_mock = Mock(return_value=incident)
+    def create_and_save_incident(*args, **kwargs):
+        db_session.add(incident)
+        db_session.commit()
+        return incident
+
+    create_incident_mock = Mock(
+        side_effect=create_and_save_incident
+    )
 
     monkeypatch.setattr(
         scheduler,
@@ -135,12 +181,10 @@ async def test_failure_at_threshold_creates_incident(
     monkeypatch.setattr(
         scheduler,
         "collect_application_logs",
-        AsyncMock(
-            return_value={
-                "logs_url": "http://localhost:9000/api/logs",
-                "logs": {"entries": ["Test application failure"]}
-            }
-        )
+        AsyncMock(return_value={
+            "logs_url": "http://localhost:9000/api/logs",
+            "logs": {"entries": ["Test application failure"]}
+        })
     )
 
     rca_mock = AsyncMock()
@@ -151,30 +195,47 @@ async def test_failure_at_threshold_creates_incident(
         rca_mock
     )
 
-    scheduler.failure_counts[101] = 1
+    state = MonitoringState(
+        app_id=app_id,
+        failure_count=1,
+        recovery_success_count=0,
+        alerted=False
+    )
+
+    db_session.add(state)
+    db_session.commit()
 
     app_config = {
-        "id": 101,
-        "name": "Test Application",
-        "health_url": "http://localhost:9000/health",
-        "timeout_seconds": 5.0,
+        "id": app_id,
+        "name": test_app.name,
+        "health_url": test_app.health_url,
+        "timeout_seconds": test_app.timeout_seconds,
         "failure_threshold": 2
     }
 
     await scheduler.check_registered_app(app_config)
 
-    assert scheduler.failure_counts[101] == 2
-    assert 101 in scheduler.alerted_apps
-    assert scheduler.active_incidents[101] == "INC-SCHEDULER-001"
+    state = (
+        db_session.query(MonitoringState)
+        .filter(MonitoringState.app_id == app_id)
+        .first()
+    )
+
+    assert state.failure_count == 2
+    assert state.alerted is True
+    assert state.active_incident_id == "INC-SCHEDULER-001"
 
     create_incident_mock.assert_called_once()
     rca_mock.assert_awaited_once()
 
+
 @pytest.mark.asyncio
 async def test_three_healthy_checks_verify_recovery(
     db_session,
+    test_app,
     monkeypatch
 ):
+    app_id = test_app.id
 
     monkeypatch.setattr(
         scheduler,
@@ -194,7 +255,30 @@ async def test_three_healthy_checks_verify_recovery(
         Mock()
     )
 
-    recovery = SimpleNamespace(
+    incident = Incident(
+        incident_id="INC-SCHEDULER-002",
+        app_id=app_id,
+        fingerprint="TEST-FINGERPRINT-002",
+        title="Test Application is unhealthy",
+        description="Test application failure",
+        severity="HIGH",
+        status="OPEN"
+    )
+
+    db_session.add(incident)
+
+    state = MonitoringState(
+        app_id=app_id,
+        failure_count=0,
+        recovery_success_count=2,
+        alerted=True,
+        active_incident_id="INC-SCHEDULER-002"
+    )
+
+    db_session.add(state)
+    db_session.commit()
+
+    recovery = Mock(
         recovery_id="RCV-SCHEDULER-001",
         status="VERIFIED"
     )
@@ -209,15 +293,11 @@ async def test_three_healthy_checks_verify_recovery(
         verify_mock
     )
 
-    scheduler.alerted_apps.add(101)
-    scheduler.active_incidents[101] = "INC-SCHEDULER-001"
-    scheduler.recovery_success_counts[101] = 2
-
     app_config = {
-        "id": 101,
-        "name": "Test Application",
-        "health_url": "http://localhost:9000/health",
-        "timeout_seconds": 5.0,
+        "id": app_id,
+        "name": test_app.name,
+        "health_url": test_app.health_url,
+        "timeout_seconds": test_app.timeout_seconds,
         "failure_threshold": 2
     }
 
@@ -225,6 +305,13 @@ async def test_three_healthy_checks_verify_recovery(
 
     verify_mock.assert_called_once()
 
-    assert 101 not in scheduler.alerted_apps
-    assert 101 not in scheduler.active_incidents
-    assert 101 not in scheduler.recovery_success_counts
+    state = (
+        db_session.query(MonitoringState)
+        .filter(MonitoringState.app_id == app_id)
+        .first()
+    )
+
+    assert state.failure_count == 0
+    assert state.recovery_success_count == 0
+    assert state.alerted is False
+    assert state.active_incident_id is None

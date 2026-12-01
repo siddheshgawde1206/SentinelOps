@@ -1,3 +1,4 @@
+
 import os
 from dotenv import load_dotenv
 
@@ -11,6 +12,14 @@ class Settings:
     APP_PORT = 8000
 
     HEALTH_CHECK_URL = "http://127.0.0.1:8000/health"
+
+    # SSRF protection:
+    # Only explicitly trusted hosts may access private or loopback IPs.
+    SSRF_ALLOWED_HOSTS = [
+        host.strip().lower().rstrip(".")
+        for host in os.getenv("SSRF_ALLOWED_HOSTS", "").split(",")
+        if host.strip()
+    ]
 
     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
     OLOSTEP_API_KEY = os.getenv("OLOSTEP_API_KEY")

@@ -3,7 +3,8 @@ import asyncio
 import json
 import logging
 import time
-import httpx
+
+from core.safe_http import safe_get
 
 from database.connection import SessionLocal
 from models.incident import Incident
@@ -19,19 +20,25 @@ from services.investigation_service import (
 )
 from services.recovery_service import verify_monitored_app_recovery
 
+from services.monitoring_state_service import (
+    get_or_create_monitoring_state,
+    save_monitoring_state,
+    reset_monitoring_state
+)
+
+from services.monitoring_lock_service import (
+    try_acquire_monitoring_lock,
+    release_monitoring_lock
+)
+
 from app.monitoring.health_checker import check_application_health
 
 
 logger = logging.getLogger("SentinelOps.Scheduler")
 
-failure_counts = {}
-recovery_success_counts = {}
-
-alerted_apps = set()
-active_incidents = {}
-
 active_tasks = {}
 next_check_times = {}
+inactive_app_ids = set()
 
 REQUIRED_RECOVERY_CHECKS = 3
 
@@ -49,15 +56,21 @@ async def collect_application_logs(health_url, timeout_seconds):
     logs_url = health_url.rsplit("/", 1)[0] + "/api/logs"
 
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.get(logs_url)
-            response.raise_for_status()
+        response = await safe_get(
+            url=logs_url,
+            timeout_seconds=timeout_seconds
+        )
 
-            return {
-                "logs_url": logs_url,
-                "status_code": response.status_code,
-                "logs": response.json()
-            }
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Log endpoint returned HTTP {response.status_code}"
+            )
+
+        return {
+            "logs_url": logs_url,
+            "status_code": response.status_code,
+            "logs": response.json()
+        }
 
     except Exception as error:
         logger.warning(
@@ -197,8 +210,31 @@ async def check_registered_app(app_config):
     app_name = app_config["name"]
 
     db = SessionLocal()
+    lock_acquired = False
 
     try:
+
+        # Acquire a per-application lock before reading monitoring state.
+        lock_acquired = try_acquire_monitoring_lock(
+            db=db,
+            app_id=app_id
+        )
+
+        if not lock_acquired:
+
+            logger.debug(
+                "Skipping monitoring check for app %s. "
+                "Another worker already owns its monitoring lock.",
+                app_id
+            )
+
+            return
+
+        # Load persistent monitoring state from PostgreSQL.
+        state = get_or_create_monitoring_state(
+            db=db,
+            app_id=app_id
+        )
 
         result = await check_application_health(
             app_config["health_url"],
@@ -220,18 +256,18 @@ async def check_registered_app(app_config):
 
         if result["status"] == "unhealthy":
 
-            failure_counts[app_id] = (
-                failure_counts.get(app_id, 0) + 1
-            )
+            state.failure_count += 1
 
             # A failed check resets recovery progress.
-            recovery_success_counts[app_id] = 0
+            state.recovery_success_count = 0
 
-            print(f"Failure count: {failure_counts[app_id]}")
+            save_monitoring_state(db, state)
+
+            print(f"Failure count: {state.failure_count}")
 
             if (
-                failure_counts[app_id] >= app_config["failure_threshold"]
-                and app_id not in alerted_apps
+                state.failure_count >= app_config["failure_threshold"]
+                and not state.alerted
             ):
 
                 incident = create_incident(
@@ -243,7 +279,7 @@ async def check_registered_app(app_config):
                         f"HTTP Status: {result['http_status_code']}\n"
                         f"Response Time: {result['response_time_ms']} ms\n"
                         f"Error: {result['error']}\n"
-                        f"Failure Count: {failure_counts[app_id]}"
+                        f"Failure Count: {state.failure_count}"
                     ),
                     severity="HIGH",
                     fingerprint=f"MONITORED_APP:{app_id}:HEALTH_FAILURE",
@@ -252,8 +288,11 @@ async def check_registered_app(app_config):
 
                 incident_id = incident.incident_id
 
-                active_incidents[app_id] = incident_id
-                alerted_apps.add(app_id)
+                # Persist incident tracking immediately.
+                state.active_incident_id = incident_id
+                state.alerted = True
+
+                save_monitoring_state(db, state)
 
                 print("\nALERT: Application is DOWN!")
                 print("PostgreSQL Incident ID:", incident_id)
@@ -267,7 +306,7 @@ async def check_registered_app(app_config):
                     "response_time_ms": result["response_time_ms"],
                     "error": result["error"],
                     "checked_at": result["checked_at"],
-                    "consecutive_failures": failure_counts[app_id]
+                    "consecutive_failures": state.failure_count
                 }
 
                 save_incident_evidence(
@@ -322,7 +361,7 @@ async def check_registered_app(app_config):
                     logs_result=logs_result
                 )
 
-            elif app_id in alerted_apps:
+            elif state.alerted:
 
                 print(
                     "Recovery verification reset: application failed again."
@@ -334,10 +373,10 @@ async def check_registered_app(app_config):
 
         else:
 
-            failure_counts[app_id] = 0
+            state.failure_count = 0
 
             # Restore active incident tracking after backend restart.
-            if app_id not in alerted_apps:
+            if not state.alerted:
 
                 existing_incident = find_active_app_incident(
                     db,
@@ -346,32 +385,34 @@ async def check_registered_app(app_config):
 
                 if existing_incident:
 
-                    active_incidents[app_id] = (
+                    state.active_incident_id = (
                         existing_incident.incident_id
                     )
 
-                    alerted_apps.add(app_id)
-                    recovery_success_counts[app_id] = 0
+                    state.alerted = True
+                    state.recovery_success_count = 0
+
+                    save_monitoring_state(db, state)
 
                     print(
                         "Restored active incident:",
                         existing_incident.incident_id
                     )
 
-            if app_id in alerted_apps:
+            if state.alerted:
 
-                recovery_success_counts[app_id] = (
-                    recovery_success_counts.get(app_id, 0) + 1
-                )
+                state.recovery_success_count += 1
 
-                successful_checks = recovery_success_counts[app_id]
+                save_monitoring_state(db, state)
+
+                successful_checks = state.recovery_success_count
 
                 print(
                     f"Recovery verification: "
                     f"{successful_checks}/{REQUIRED_RECOVERY_CHECKS}"
                 )
 
-                incident_id = active_incidents.get(app_id)
+                incident_id = state.active_incident_id
 
                 if not incident_id:
 
@@ -380,7 +421,9 @@ async def check_registered_app(app_config):
                     if incident:
 
                         incident_id = incident.incident_id
-                        active_incidents[app_id] = incident_id
+                        state.active_incident_id = incident_id
+
+                        save_monitoring_state(db, state)
 
                 if not incident_id:
 
@@ -389,9 +432,7 @@ async def check_registered_app(app_config):
                         app_name
                     )
 
-                    alerted_apps.discard(app_id)
-                    recovery_success_counts.pop(app_id, None)
-
+                    reset_monitoring_state(db, app_id)
                     return
 
                 if successful_checks >= REQUIRED_RECOVERY_CHECKS:
@@ -419,9 +460,8 @@ async def check_registered_app(app_config):
                             incident_id
                         )
 
-                        alerted_apps.discard(app_id)
-                        active_incidents.pop(app_id, None)
-                        recovery_success_counts.pop(app_id, None)
+                        # Clear persistent counters after verified recovery.
+                        reset_monitoring_state(db, app_id)
 
                     else:
 
@@ -446,6 +486,29 @@ async def check_registered_app(app_config):
         )
 
     finally:
+
+        # Always release the lock before returning the DB connection
+        # to the connection pool.
+        if lock_acquired:
+
+            try:
+
+                release_monitoring_lock(
+                    db=db,
+                    app_id=app_id
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "Could not release monitoring lock for app %s. "
+                    "Invalidating the database session to avoid "
+                    "returning a locked connection to the pool.",
+                    app_id
+                )
+
+                db.invalidate()
+
         db.close()
 
 
@@ -465,10 +528,19 @@ async def monitoring_scheduler(stop_event):
 
             for app in applications:
 
+                app_id = app.id
+
+                # Reset persistent state once when an app is disabled.
                 if not app.enabled:
+
+                    if app_id not in inactive_app_ids:
+
+                        reset_monitoring_state(db, app_id)
+                        inactive_app_ids.add(app_id)
+
                     continue
 
-                app_id = app.id
+                inactive_app_ids.discard(app_id)
                 current_app_ids.add(app_id)
 
                 current_time = time.monotonic()
@@ -495,16 +567,13 @@ async def monitoring_scheduler(stop_event):
                         current_time + app.interval_seconds
                     )
 
-            # Clean up deleted or disabled applications.
+            # Clean up deleted applications.
             for app_id in list(next_check_times):
 
                 if app_id not in current_app_ids:
 
                     next_check_times.pop(app_id, None)
-                    failure_counts.pop(app_id, None)
-                    recovery_success_counts.pop(app_id, None)
-                    alerted_apps.discard(app_id)
-                    active_incidents.pop(app_id, None)
+                    inactive_app_ids.discard(app_id)
 
         except Exception:
 
